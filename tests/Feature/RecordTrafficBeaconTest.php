@@ -139,3 +139,20 @@ it('keeps secret route parameters as placeholders, and sends no real path for un
     'optional parameter left out' => ['/docs', 'docs/{page?}', '/docs'],
     'no route matched' => ['/wp-login.php', null, null],
 ]);
+
+it('skips AI fetchers, scanners and scripts, but not browsers', function (string $userAgent, bool $isBot) {
+    $method = new ReflectionMethod(RecordTrafficBeacon::class, 'isBot');
+    $request = Request::create('/', server: ['HTTP_USER_AGENT' => $userAgent]);
+
+    expect($method->invoke(app(RecordTrafficBeacon::class), $request))->toBe($isBot);
+})->with([
+    ['Python/3.11 aiohttp/3.9.1', true],
+    ['Scrapy/2.11 (+https://scrapy.org)', true],
+    ['Mozilla/5.0 (compatible; Perplexity-User/1.0)', true],
+    ['meta-externalagent/1.1', true],
+    ['Mozilla/5.0 zgrab/0.x', true],
+    ['Mozilla/5.0 (compatible; CensysInspect/1.1)', true],
+    ['Ruby', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1', false],
+    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36', false],
+]);

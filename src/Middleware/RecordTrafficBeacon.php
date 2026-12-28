@@ -3,10 +3,10 @@
 namespace Bitpixel\TrafficBeacon\Middleware;
 
 use Bitpixel\TrafficBeacon\BeaconBuffer;
+use Bitpixel\TrafficBeacon\Support\VisitedPath;
 use Closure;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Http\Request;
-use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -40,14 +40,10 @@ class RecordTrafficBeacon
     private const array METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 
     /**
-     * Route parameters whose values are never sent, even with real URLs on.
+     * User agents of crawlers, AI fetchers, scanners, link previewers, uptime monitors and
+     * HTTP libraries.
      */
-    private const string SECRET_PARAMETER = '/token|password|secret|signature|hash|code|key/i';
-
-    /**
-     * User agents of crawlers, link previewers, uptime monitors and HTTP libraries.
-     */
-    private const string BOT_PATTERN = '/bot\b|bot\/|crawl|spider|slurp|mediapartners|bingpreview|facebookexternalhit|embedly|quora link preview|whatsapp|telegram|discord|skypeuripreview|pingdom|uptime|statuscake|site24x7|monitor|headless|lighthouse|pagespeed|gtmetrix|curl\/|wget\/|python-|go-http-client|okhttp|java\/|libwww|httpclient|axios\/|node-fetch|guzzlehttp|postman|insomnia/i';
+    private const string BOT_PATTERN = '/bot\b|bot\/|crawl|spider|slurp|mediapartners|bingpreview|facebookexternalhit|embedly|quora link preview|whatsapp|telegram|discord|skypeuripreview|pingdom|uptime|statuscake|site24x7|monitor|headless|lighthouse|pagespeed|gtmetrix|curl\/|wget\/|python-|python\/|aiohttp|^ruby|scrapy|perplexity|meta-external|censys|zgrab|masscan|nuclei|nmap|go-http-client|okhttp|java\/|libwww|httpclient|axios\/|node-fetch|guzzlehttp|postman|insomnia/i';
 
     private const string STARTED_AT = 'traffic_beacon.started_at';
 
@@ -98,7 +94,7 @@ class RecordTrafficBeacon
             $beacon['user'] = $user;
         }
 
-        if ((isset($beacon['user']) || ($this->config['real_urls'] ?? false)) && ($url = $this->visitedUrl($request)) !== null) {
+        if ((isset($beacon['user']) || ($this->config['real_urls'] ?? false)) && ($url = VisitedPath::fromRoute($request)) !== null) {
             $beacon['url'] = $url;
         }
 
@@ -174,34 +170,6 @@ class RecordTrafficBeacon
         $uri = $request->route()?->uri();
 
         return $uri === null ? 'unmatched' : Str::limit('/'.ltrim($uri, '/'), 250, '');
-    }
-
-    /**
-     * The path actually opened: the route pattern with each parameter filled in (IDs
-     * included, never the query string). Parameters that look secret, such as a
-     * password-reset `{token}` or an email-verification `{hash}`, stay placeholders.
-     * Requests that matched no route (scanners probing for files) have none.
-     */
-    private function visitedUrl(Request $request): ?string
-    {
-        $route = $request->route();
-
-        // No route, or one never bound to the request, has no parameter values to fill in.
-        if (! $route instanceof Route || (str_contains($route->uri(), '{') && ! $route->hasParameters())) {
-            return null;
-        }
-
-        $path = preg_replace_callback('/\{(\w+)\??\}/', function (array $match) use ($route): string {
-            $value = $route->originalParameter($match[1]);
-
-            return match (true) {
-                $value === null || $value === '' => '',
-                preg_match(self::SECRET_PARAMETER, $match[1]) === 1 => '{'.$match[1].'}',
-                default => (string) $value,
-            };
-        }, $route->uri());
-
-        return Str::limit('/'.trim((string) preg_replace('#/{2,}#', '/', (string) $path), '/'), 500, '');
     }
 
     /**

@@ -108,7 +108,8 @@ return [
     | Where beacons wait between flushes. When this cache store is Redis
     | (6.2+), the buffer is a Redis list. Otherwise beacons are appended to a
     | spool file in `spool_path` on the local disk. Both cost O(1) per request,
-    | so Redis is optional.
+    | so Redis is optional. Crash, job and schedule reports the dashboard
+    | couldn't take are always kept in `spool_path`, and sent once it can.
     */
 
     'cache_store' => env('TRAFFIC_BEACON_CACHE_STORE'),
@@ -144,13 +145,15 @@ return [
     /*
     | Queued jobs. Each queue worker counts the jobs it runs, per job class, queue
     | and minute (how many finished, failed or were retried, how long they took
-    | and waited), and sends the counts every `flush_interval` seconds for the
-    | dashboard's Jobs tab: TRAFFIC_BEACON_TRACK_JOBS=true|false. Only the job's
+    | and waited), and sends the counts every `jobs_flush_interval` seconds for
+    | the dashboard's Jobs tab: TRAFFIC_BEACON_TRACK_JOBS=true|false. Only the job's
     | class and timings are sent, never its payload. Jobs on the sync connection
     | aren't counted.
     */
 
     'track_jobs' => filter_var(env('TRAFFIC_BEACON_TRACK_JOBS', true), FILTER_VALIDATE_BOOLEAN),
+
+    'jobs_flush_interval' => (int) env('TRAFFIC_BEACON_JOBS_FLUSH_INTERVAL', 60),
 
     /*
     | Scheduled tasks. The scheduler reports the tasks in its schedule (name, cron

@@ -3,7 +3,9 @@
 namespace Bitpixel\TrafficBeacon;
 
 use Bitpixel\TrafficBeacon\Console\FlushBeacons;
+use Bitpixel\TrafficBeacon\Console\TestBeacon;
 use Bitpixel\TrafficBeacon\Middleware\RecordTrafficBeacon;
+use Bitpixel\TrafficBeacon\Support\DashboardClient;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Events\ScheduledBackgroundTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskFailed;
@@ -17,6 +19,7 @@ use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Queue\Events\Looping;
 use Illuminate\Queue\Events\WorkerStopping;
 use Illuminate\Support\Facades\Event;
@@ -58,6 +61,8 @@ class TrafficBeaconServiceProvider extends ServiceProvider
             $this->publishes([
                 __DIR__.'/../config/traffic-beacon.php' => config_path('traffic-beacon.php'),
             ], 'traffic-beacon-config');
+
+            $this->commands([TestBeacon::class]);
         }
 
         // Never record the host app's own test runs.
@@ -83,7 +88,11 @@ class TrafficBeaconServiceProvider extends ServiceProvider
             // The lock lasts a minute: the default 24 hours would stop flushing
             // for a day if a flush is killed.
             $this->callAfterResolving(Schedule::class, function (Schedule $schedule): void {
-                $schedule->call(fn (BeaconBuffer $buffer) => $buffer->flush())
+                $schedule->call(function (BeaconBuffer $buffer): void {
+                    if (! (new DashboardClient(config('traffic-beacon')))->paused()) {
+                        $buffer->flush();
+                    }
+                })
                     ->name('traffic-beacon:flush')
                     ->everyFiveSeconds()
                     ->withoutOverlapping(1);
@@ -104,6 +113,7 @@ class TrafficBeaconServiceProvider extends ServiceProvider
             Event::listen(JobProcessed::class, [$jobs, 'processed']);
             Event::listen(JobExceptionOccurred::class, [$jobs, 'threw']);
             Event::listen(JobFailed::class, [$jobs, 'failed']);
+            Event::listen(JobTimedOut::class, [$jobs, 'timedOut']);
             Event::listen(Looping::class, fn () => $jobs->flush());
             Event::listen(WorkerStopping::class, fn () => $jobs->flush(force: true));
             $this->app->terminating(fn () => $jobs->flush(force: true));
@@ -148,6 +158,11 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         });
 
         $this->app->make(IssueReporter::class)->listen();
+
+        if ($this->app->runningInConsole()) {
+            Event::listen(JobProcessing::class, fn (JobProcessing $event) => $this->app->make(IssueReporter::class)->jobStarting($event));
+            Event::listen([JobProcessed::class, Looping::class], fn () => $this->app->make(IssueReporter::class)->jobEnded());
+        }
 
         $flush = fn () => $this->app->make(IssueReporter::class)->flush();
 

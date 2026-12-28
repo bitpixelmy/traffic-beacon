@@ -5,11 +5,14 @@ use Bitpixel\TrafficBeacon\ScheduleReporter;
 use Bitpixel\TrafficBeacon\TrafficBeaconServiceProvider;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\QueryException;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Queue\Events\WorkerStopping;
 use Illuminate\Queue\Jobs\FakeJob;
 use Illuminate\Support\Facades\Artisan;
@@ -31,15 +34,20 @@ function bootWorkInProduction(): void
 /**
  * A queued job as a worker sees it.
  */
-function workerJob(string $class = 'App\\Jobs\\SendInvoice', int $waitedSeconds = 2): FakeJob
+function workerJob(string $class = 'App\\Jobs\\SendInvoice', int $waitedSeconds = 2, ?int $delay = null, int $attempts = 1): FakeJob
 {
-    return new class($class, $waitedSeconds) extends FakeJob
+    return new class($class, $waitedSeconds, $delay, $attempts) extends FakeJob
     {
-        public function __construct(private string $class, private int $waitedSeconds) {}
+        public function __construct(private string $class, private int $waitedSeconds, private ?int $delay, private int $tries) {}
+
+        public function attempts()
+        {
+            return $this->tries;
+        }
 
         public function getRawBody()
         {
-            return json_encode(['displayName' => $this->class, 'job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'createdAt' => time() - $this->waitedSeconds]);
+            return json_encode(['displayName' => $this->class, 'job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'createdAt' => time() - $this->waitedSeconds, 'delay' => $this->delay]);
         }
 
         public function getQueue()
@@ -164,4 +172,96 @@ it('reports nothing about jobs or the schedule when turned off', function () {
     runScheduler();
 
     Http::assertNothingSent();
+});
+
+it('counts a wait from when the job was due, never past what the dashboard accepts', function (int $age, ?int $delay, int $attempts, int $seconds) {
+    bootWorkInProduction();
+
+    event(new JobProcessing('redis', $job = workerJob('App\\Jobs\\Remind', $age, $delay, $attempts)));
+    event(new JobProcessed('redis', $job));
+
+    expect(app(JobReporter::class)->pending()[0]['wait_ms_max'] / 1000)->toBeGreaterThanOrEqual($seconds)->toBeLessThanOrEqual($seconds + 1);
+})->with([
+    'not delayed' => [30, null, 1, 30],
+    'delayed an hour, then waited 5 seconds' => [3605, 3600, 1, 5],
+    'delayed two days' => [172_800, 172_800, 1, 0],
+    'stuck for two days' => [172_800, null, 1, 86_400],
+    'a retry' => [600, null, 2, 0],
+]);
+
+it('counts a job that timed out and will be retried', function () {
+    bootWorkInProduction();
+
+    event(new JobProcessing('redis', $job = workerJob()));
+    event(new JobTimedOut('redis', $job, 60));
+    event(new WorkerStopping(0));
+
+    expect(Http::recorded()->first()[0]['jobs'][0])->toMatchArray(['released' => 1, 'failed' => 0, 'processed' => 0]);
+});
+
+it('counts a job that timed out for the last time once, as failed', function () {
+    bootWorkInProduction();
+
+    event(new JobProcessing('redis', $job = workerJob()));
+    $job->fail();
+    event(new JobFailed('redis', $job, new RuntimeException('Timed out')));
+    event(new JobTimedOut('redis', $job, 60));
+    event(new WorkerStopping(0));
+
+    expect(Http::recorded()->first()[0]['jobs'][0])->toMatchArray(['released' => 0, 'failed' => 1]);
+});
+
+it('does not hold up the tasks when the dashboard is down, and reports their runs later', function () {
+    Http::swap(new Factory);
+    $up = false;
+    Http::fake(function () use (&$up) {
+        return $up ? Http::response([], 202) : Http::failedConnection()();
+    });
+    $ran = 0;
+    foreach (range(1, 5) as $number) {
+        app(Schedule::class)->call(function () use (&$ran): void {
+            $ran++;
+        })->everyMinute()->name("task-{$number}");
+    }
+    bootWorkInProduction();
+
+    runScheduler();
+    expect($ran)->toBe(5)->and(Http::recorded()->count())->toBeLessThanOrEqual(1);
+
+    $up = true;
+    $this->travel(61)->seconds();
+    app(ScheduleReporter::class)->flush();
+
+    $runs = collect(sentSchedules())->flatMap(fn (array $report) => $report['runs']);
+    expect($runs->where('status', 'success'))->toHaveCount(5)
+        ->and($runs->where('status', 'started'))->toBeEmpty();
+});
+
+it('stops reporting starts once they have taken a second', function () {
+    Http::swap(new Factory);
+    Http::fake(function () {
+        usleep(600_000);
+
+        return Http::response([], 202);
+    });
+    foreach (range(1, 6) as $number) {
+        app(Schedule::class)->call(fn () => null)->everyMinute()->name("task-{$number}");
+    }
+    bootWorkInProduction();
+
+    runScheduler();
+
+    // Two starts (1.2 seconds), then everything else at the end.
+    $reports = sentSchedules();
+    expect($reports)->toHaveCount(3)
+        ->and(collect($reports)->flatMap(fn (array $report) => $report['runs'])->where('status', 'success'))->toHaveCount(6);
+});
+
+it('leaves a failed query\'s values out of a failed task\'s error', function () {
+    app(Schedule::class)->call(fn () => throw new QueryException('mysql', 'select ?', ['jane@example.com'], new PDOException('Gone away')))->everyMinute()->name('sync');
+    bootWorkInProduction();
+
+    runScheduler();
+
+    expect(json_encode(sentSchedules()))->toContain('Gone away')->not->toContain('jane@example.com');
 });

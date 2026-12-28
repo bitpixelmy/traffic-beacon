@@ -40,7 +40,7 @@ composer config repositories.traffic-beacon vcs https://github.com/bitpixelmy/tr
 ### 2. Install the package
 
 ```bash
-composer require bitpixel/traffic-beacon:^0.2.0
+composer require bitpixel/traffic-beacon:^0.2.1
 ```
 
 The repository is public, so no GitHub token or Composer authentication is needed.
@@ -78,6 +78,14 @@ TRAFFIC_BEACON_ISSUES_ENDPOINT=
 TRAFFIC_BEACON_ISSUE_THROTTLE=10
 ```
 
+### 3. Check it
+
+```bash
+php artisan traffic-beacon:test
+```
+
+It checks that the beacon is on and that each of the dashboard's endpoints can be reached and takes the token. Nothing is reported.
+
 | Env | Default | Purpose |
 | --- | --- | --- |
 | `TRAFFIC_BEACON_ENABLED` | `true` | Turn the beacon on or off without uninstalling it. Required. |
@@ -97,6 +105,7 @@ TRAFFIC_BEACON_ISSUE_THROTTLE=10
 | `TRAFFIC_BEACON_ISSUES_ENDPOINT` | endpoint + `/issues` | Where exceptions are sent. |
 | `TRAFFIC_BEACON_ISSUE_THROTTLE` | `10` | Seconds between reports of the same exception. `0` sends every one. |
 | `TRAFFIC_BEACON_TRACK_JOBS` | `true` | Count the queued jobs the workers run, for the Jobs tab. |
+| `TRAFFIC_BEACON_JOBS_FLUSH_INTERVAL` | `60` | Seconds between a worker's job counts. |
 | `TRAFFIC_BEACON_TRACK_SCHEDULE` | `true` | Report the scheduler's tasks and runs, for the Jobs tab. |
 | `TRAFFIC_BEACON_JOBS_ENDPOINT` | endpoint + `/jobs` | Where job counts are sent. |
 | `TRAFFIC_BEACON_SCHEDULE_ENDPOINT` | endpoint + `/schedule` | Where the scheduler's reports are sent. |
@@ -122,7 +131,14 @@ The change takes effect on the next request. If the site caches its config (`php
 | Redis | A Redis list | Shared by all servers behind a load balancer. Set `TRAFFIC_BEACON_CACHE_STORE=redis` if Redis isn't the default store. |
 | Anything else | A spool file on local disk | `storage/framework/cache/traffic-beacon`. One appended line per request. Each server flushes its own file. |
 
-Both cost O(1) per request. If the dashboard is down, batches are dropped rather than retried, and the buffer is capped at `max_buffer` beacons.
+Both cost O(1) per request. The buffer is capped at `max_buffer` beacons.
+
+## When the dashboard is down
+
+- **Sending pauses** after a failure, for 15 seconds at first and up to a minute, so requests, jobs and scheduled tasks don't each wait for a timeout and the log isn't filled.
+- **Crash, job and schedule reports are kept** as files in `TRAFFIC_BEACON_SPOOL_PATH` on each server, for up to 3 days and 20 MB, and sent once the dashboard is back. Each has an ID, so one the dashboard did take isn't counted twice (this needs a dashboard that knows the `X-Beacon-Report` header).
+- **Traffic is best effort:** beacons wait in the buffer during a pause, but a batch that fails to send is dropped.
+- **One bad report doesn't take others with it:** when the dashboard turns down a batch of crashes or job counts, they are sent one by one and only the bad ones are dropped.
 
 ## Real visitor IPs behind a proxy
 
@@ -167,9 +183,10 @@ Every exception the site's exception handler reports is also sent to the dashboa
 
 - **Only what the site would log.** Exceptions in the handler's `dontReport` list (404s, validation errors, expired sessions and so on) are skipped, and so is anything `report()` would skip.
 - **Sent after the work is done:** after the response has gone out, after an artisan command, or between a queue worker's jobs. Fatal errors (out of memory, time limit) are sent straight away.
-- **What's sent:** the exception's class, message, code, file and line, up to 50 stack frames (file, line and function, never their arguments), the lines of code around the app's own line closest to the throw (so an exception from inside `vendor/` shows the app code that led to it), up to 3 previous exceptions, and the PHP and Laravel versions, environment and hostname. For a request: its method, route, route name, URL **without the query string**, the signed-in user's ID and the user agent. For a command: its name, without arguments. Headers, cookies, input and the session are never sent.
+- **What's sent:** the exception's class, message, code, file and line, up to 50 stack frames (file, line and function, never their arguments), the lines of code around the app's own line closest to the throw (so an exception from inside `vendor/` shows the app code that led to it), up to 3 previous exceptions, and the PHP and Laravel versions, environment and hostname. For a request: its method, route, route name, URL **without the query string**, the signed-in user's ID and the user agent. For a command: its name, without arguments, and for a queued job its class. Headers, cookies, input and the session are never sent.
 - **A crash storm costs one call.** The same exception is sent at most once every `TRAFFIC_BEACON_ISSUE_THROTTLE` seconds; the repeats in between are counted and sent with the next report, so the dashboard's occurrence counts stay right.
-- **It never breaks the site.** Reporting can't throw, and if the dashboard is down the reports are dropped.
+- **Secrets and query values stay out.** Route parameters that look secret (`{token}`, `{hash}`, …) stay placeholders in the URL. A failed database query is sent with `?` in place of its values, in its message and in the database's own error. Other exception messages are sent as they are, so don't put personal data in them.
+- **It never breaks the site.** Reporting can't throw, and if the dashboard is down the reports are kept and [sent later](#when-the-dashboard-is-down).
 
 ### Reporting exceptions you handle
 
@@ -198,8 +215,8 @@ Set `TRAFFIC_BEACON_CAPTURE_EXCEPTIONS=false` to keep the traffic beacon but sto
 
 From v0.2.0 the beacon also reports the work the site does in the background, for the dashboard's **Jobs** tab. Both are on by default and use the same endpoint and token.
 
-- **Queued jobs:** each queue worker counts the jobs it runs, per job class, queue and minute: how many finished, failed for good, or failed and were released to try again, their total and longest duration, and how long they waited in the queue. Counts are sent between jobs, at most once per `TRAFFIC_BEACON_FLUSH_INTERVAL` seconds, and when the worker stops. Only the job's class and timings are sent, never its payload. Jobs on the `sync` connection aren't counted.
-- **Scheduled tasks:** when a task starts and when `schedule:run` ends, the scheduler sends the tasks in its schedule that run in this environment (name, cron expression, timezone) and how each run went (start, duration, exit code, and a failing exception's class and message). A task run in the background reports its exit code from `schedule:finish`. Tasks repeating within the minute are reported once per minute, with a count. Task output is never sent.
+- **Queued jobs:** each queue worker counts the jobs it runs, per job class, queue and minute: how many finished, failed for good, or failed and were released to try again, their total and longest duration, and how long they waited for a worker (from when a delayed job was due; retries count as no wait). Counts are sent between jobs, at most once per `TRAFFIC_BEACON_JOBS_FLUSH_INTERVAL` seconds, and when the worker stops. Only the job's class and timings are sent, never its payload. Jobs on the `sync` connection aren't counted.
+- **Scheduled tasks:** when a task starts and when `schedule:run` ends, the scheduler sends the tasks in its schedule that run in this environment (name, cron expression, timezone) and how each run went (start, duration, exit code, and a failing exception's class and message). A task run in the background reports its exit code from `schedule:finish`. Tasks repeating within the minute are reported once per minute, with a count. Task output is never sent. If the dashboard is slow, reporting starts takes at most about a second or two per run, and the rest is sent when `schedule:run` ends.
 - **What the dashboard does with it:** it alerts when jobs keep failing, a task fails, a task hasn't started when it should have, or the scheduler stops reporting.
 - **Upgrading:** restart the queue workers (`php artisan queue:restart`) so they load the new code. Sites that published `config/traffic-beacon.php` should add the `track_jobs` and `track_schedule` keys, or republish it.
 
@@ -223,6 +240,21 @@ The Redis tests run when a Redis server is reachable on `127.0.0.1:6379` (or `RE
 Proprietary. This package is only for BitPixel's own sites. The repository is public so sites can install it without a GitHub token, but that doesn't grant a licence to use it anywhere else. See [LICENSE](LICENSE).
 
 ## Changelog
+
+### v0.2.1
+- **Privacy: no more secrets in crash reports.** The URL of a page that crashed keeps placeholders for secret route parameters, as traffic already did. Before, a crash on a password-reset page sent its token.
+- **Privacy: failed queries are sent without their values.** Messages keep the SQL with `?` placeholders, and the values are taken out of the database's own error too. This also covers a failed scheduled task's error.
+- **Crash, job and schedule reports survive a dashboard outage.** They are kept on disk and sent once it's back, instead of being dropped.
+- **An outage costs the site next to nothing:** after a failure, sending pauses for 15 to 60 seconds.
+- **One bad report no longer discards the others sent with it.** Text that isn't valid UTF-8 and names that are too long are also cleaned up first.
+- **Waiting time of delayed jobs is right:** it counts from when the job was due, and a long delay no longer gets a batch of counts turned away.
+- **Jobs that time out and are retried are counted.**
+- **Workers send job counts once a minute** instead of every 5 seconds (`TRAFFIC_BEACON_JOBS_FLUSH_INTERVAL`), so many workers don't reach the dashboard's rate limit.
+- **A slow dashboard can't hold up scheduled tasks** for more than a second or two.
+- **A crash in a queued job names the job.**
+- **More bots are skipped:** Scrapy, aiohttp, Perplexity, Meta's crawler, Censys, zgrab and other scanners.
+- **New command:** `php artisan traffic-beacon:test` checks a site's setup.
+- **Upgrading:** update the dashboard first, so it recognises reports sent twice. Then update the site and restart its queue workers (`php artisan queue:restart`). A published config doesn't need changing.
 
 ### v0.2.0
 - **Queued jobs:** queue workers count the jobs they run, per job class, queue and minute (finished, failed, retried, duration and time waiting), and send the counts to the dashboard's Jobs tab. `TRAFFIC_BEACON_TRACK_JOBS=false` turns it off.

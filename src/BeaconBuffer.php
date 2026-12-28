@@ -2,11 +2,12 @@
 
 namespace Bitpixel\TrafficBeacon;
 
+use Bitpixel\TrafficBeacon\Support\DashboardClient;
+use Bitpixel\TrafficBeacon\Support\Delivery;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Redis\Connections\Connection;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -72,10 +73,15 @@ class BeaconBuffer
         return items
         LUA;
 
+    private readonly DashboardClient $dashboard;
+
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(private readonly array $config) {}
+    public function __construct(private readonly array $config)
+    {
+        $this->dashboard = new DashboardClient($config);
+    }
 
     /**
      * @param  Beacon  $beacon
@@ -83,7 +89,7 @@ class BeaconBuffer
     public function push(array $beacon): void
     {
         $this->safely(function () use ($beacon): void {
-            $json = json_encode($beacon, JSON_THROW_ON_ERROR);
+            $json = json_encode($beacon, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
 
             if ($redis = $this->redis()) {
                 $redis->eval(self::PUSH_SCRIPT, 1, $this->redisKey(), $json, $this->maxBuffer(), self::TTL_SECONDS);
@@ -149,16 +155,22 @@ class BeaconBuffer
     }
 
     /**
-     * Send buffered beacons if the interval has passed since the last flush.
+     * Send buffered beacons if the interval has passed since the last flush, and then the
+     * reports kept while the dashboard couldn't be reached. After a failure the beacons stay
+     * in the buffer until it's time to try again.
      */
     public function flushIfDue(): void
     {
         $this->safely(function (): void {
+            if ($this->dashboard->paused()) {
+                return;
+            }
+
             $interval = max(1, (int) $this->config['flush_interval']);
 
             if ($this->redis()) {
                 if ($this->store()->add(self::FLUSHED_KEY, true, $interval)) {
-                    $this->flush();
+                    $this->flushAll();
                 }
 
                 return;
@@ -170,9 +182,15 @@ class BeaconBuffer
 
             if (! is_file($marker) || time() - (int) filemtime($marker) >= $interval) {
                 touch($marker);
-                $this->flush();
+                $this->flushAll();
             }
         });
+    }
+
+    private function flushAll(): void
+    {
+        $this->flush();
+        $this->dashboard->resend();
     }
 
     /**
@@ -186,7 +204,7 @@ class BeaconBuffer
         $sent = 0;
 
         foreach (array_chunk($beacons, max(1, (int) $this->config['batch_size'])) as $batch) {
-            if (! $this->send($batch)) {
+            if ($this->dashboard->post('traffic', ['beacons' => $batch], force: true) !== Delivery::Sent) {
                 if ($skipped = count($beacons) - $sent - count($batch)) {
                     Log::warning('Traffic beacon skipped the rest of a flush after a failed batch.', ['beacons' => $skipped]);
                 }
@@ -279,39 +297,6 @@ class BeaconBuffer
         );
 
         return array_values(array_filter($beacons, 'is_array'));
-    }
-
-    /**
-     * @param  list<array<mixed>>  $batch
-     */
-    private function send(array $batch): bool
-    {
-        try {
-            $response = Http::withToken((string) $this->config['token'])
-                ->acceptJson()
-                ->connectTimeout(1)
-                ->timeout(max(1, (int) $this->config['timeout']))
-                ->post((string) $this->config['endpoint'], ['beacons' => $batch]);
-
-            if ($response->failed()) {
-                Log::warning('Traffic beacon batch rejected by the dashboard.', [
-                    'status' => $response->status(),
-                    'beacons' => count($batch),
-                    'hint' => $response->status() === 401 ? 'Check TRAFFIC_BEACON_TOKEN.' : null,
-                ]);
-
-                return false;
-            }
-
-            return true;
-        } catch (Throwable $exception) {
-            Log::warning('Traffic beacon batch could not be sent.', [
-                'beacons' => count($batch),
-                'error' => $exception->getMessage(),
-            ]);
-
-            return false;
-        }
     }
 
     /**

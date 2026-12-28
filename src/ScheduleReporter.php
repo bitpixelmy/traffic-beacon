@@ -2,7 +2,10 @@
 
 namespace Bitpixel\TrafficBeacon;
 
-use Bitpixel\TrafficBeacon\Concerns\SendsToDashboard;
+use Bitpixel\TrafficBeacon\Support\DashboardClient;
+use Bitpixel\TrafficBeacon\Support\Delivery;
+use Bitpixel\TrafficBeacon\Support\ExceptionMessage;
+use Bitpixel\TrafficBeacon\Support\Text;
 use Illuminate\Console\Events\ScheduledBackgroundTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskFailed;
 use Illuminate\Console\Events\ScheduledTaskFinished;
@@ -32,10 +35,14 @@ use Throwable;
  */
 class ScheduleReporter
 {
-    use SendsToDashboard;
-
     /** The beacon's own flush task, which isn't the site's. */
     private const string OWN_TASK = 'traffic-beacon:flush';
+
+    /**
+     * Seconds one `schedule:run` may spend reporting that tasks started. Past that, a slow
+     * dashboard would hold up the tasks, so the rest are only reported when it ends.
+     */
+    private const float START_SECONDS = 1.0;
 
     /**
      * @var array<string, Run>
@@ -49,17 +56,23 @@ class ScheduleReporter
      */
     private array $started = [];
 
+    private float $startSeconds = 0.0;
+
+    private readonly DashboardClient $dashboard;
+
     /**
      * @param  array<string, mixed>  $config
      */
     public function __construct(
         private readonly Application $app,
         private readonly array $config,
-    ) {}
+    ) {
+        $this->dashboard = new DashboardClient($config);
+    }
 
     public function enabled(): bool
     {
-        return (bool) ($this->config['track_schedule'] ?? true) && $this->hasDashboard();
+        return (bool) ($this->config['track_schedule'] ?? true) && $this->dashboard->configured();
     }
 
     public function starting(ScheduledTaskStarting $event): void
@@ -75,7 +88,7 @@ class ScheduleReporter
             // Reported straight away, so a task that runs long isn't taken for missed.
             if (! $event->task->isRepeatable()) {
                 $this->pending[$key] = ['key' => $key, 'status' => 'started', 'started_at' => (int) $this->started[$key]];
-                $this->flush();
+                $this->reportStart();
             }
         });
     }
@@ -106,7 +119,7 @@ class ScheduleReporter
             }
 
             $this->pending[$key]['status'] = 'failed';
-            $this->pending[$key]['error'] = Str::limit(class_basename($event->exception).': '.$event->exception->getMessage(), 1000, '');
+            $this->pending[$key]['error'] = Text::clean(class_basename(Text::className(get_class($event->exception))).': '.ExceptionMessage::for($event->exception), 1000);
         });
     }
 
@@ -135,23 +148,75 @@ class ScheduleReporter
     }
 
     /**
-     * Send what's waiting, with the tasks in the schedule and that the scheduler ran.
+     * Send what's waiting, with the tasks in the schedule and that the scheduler ran. When
+     * the dashboard can't take it now, the runs are kept on disk and sent later.
      */
     public function flush(bool $withSchedule = true): bool
     {
-        try {
-            $payload = [
-                'scheduler' => ['timestamp' => time(), 'maintenance' => $this->app->isDownForMaintenance()],
-                'tasks' => $withSchedule ? $this->tasks() : [],
-                'runs' => array_values($this->pending),
-            ];
-        } catch (Throwable) {
+        // First what was kept, so a background task's start arrives before its end.
+        $this->dashboard->resend();
+
+        $payload = $this->payload($withSchedule);
+
+        if ($payload === null) {
             return false;
         }
 
         $this->pending = [];
 
-        return $this->send($this->endpointFor('schedule_endpoint', 'schedule'), $payload, 'schedule');
+        // Without runs there is nothing worth sending late: it only says the scheduler ran.
+        return ($payload['runs'] === []
+            ? $this->dashboard->post('schedule', $payload)
+            : $this->dashboard->deliver('schedule', $payload)) === Delivery::Sent;
+    }
+
+    /**
+     * Send what's waiting before a task starts, unless that has already taken too long. Runs
+     * that didn't get through are sent when `schedule:run` ends.
+     */
+    private function reportStart(): void
+    {
+        if ($this->startSeconds >= self::START_SECONDS || $this->dashboard->paused() || ($payload = $this->payload()) === null) {
+            return;
+        }
+
+        $id = DashboardClient::newId();
+        $began = microtime(true);
+        $delivery = $this->dashboard->post('schedule', $payload, $id, timeout: 1);
+        $this->startSeconds += microtime(true) - $began;
+
+        $isStart = fn (array $run): bool => $run['status'] === 'started';
+
+        if ($delivery !== Delivery::Later) {
+            $this->pending = [];
+
+            return;
+        }
+
+        // Finished runs are kept under the same ID, in case the dashboard did take them. The
+        // starts stay, to be replaced by how those tasks went.
+        $finished = array_filter($this->pending, fn (array $run): bool => ! $isStart($run));
+        $this->pending = array_filter($this->pending, $isStart);
+
+        if ($finished !== []) {
+            $this->dashboard->keep('schedule', [...$payload, 'runs' => array_values($finished)], $id);
+        }
+    }
+
+    /**
+     * @return array{scheduler: array{timestamp: int, maintenance: bool}, tasks: list<array<string, mixed>>, runs: list<Run>}|null
+     */
+    private function payload(bool $withSchedule = true): ?array
+    {
+        try {
+            return [
+                'scheduler' => ['timestamp' => time(), 'maintenance' => $this->app->isDownForMaintenance()],
+                'tasks' => $withSchedule ? $this->tasks() : [],
+                'runs' => array_values($this->pending),
+            ];
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
@@ -248,7 +313,7 @@ class ScheduleReporter
             ? $task->description
             : (string) preg_replace('/^.*?[\'"]?artisan[\'"]?\s+/', '', (string) $task->getSummaryForDisplay());
 
-        return Str::limit(trim($name) ?: 'Callback', 255, '');
+        return Str::limit(Text::clean(trim($name)) ?: 'Callback', 255, '');
     }
 
     private function timezone(Event $task): string

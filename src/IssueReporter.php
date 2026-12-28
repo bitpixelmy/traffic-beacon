@@ -2,11 +2,16 @@
 
 namespace Bitpixel\TrafficBeacon;
 
+use Bitpixel\TrafficBeacon\Support\DashboardClient;
+use Bitpixel\TrafficBeacon\Support\Delivery;
+use Bitpixel\TrafficBeacon\Support\ExceptionMessage;
+use Bitpixel\TrafficBeacon\Support\Text;
+use Bitpixel\TrafficBeacon\Support\VisitedPath;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Http\Request;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Symfony\Component\ErrorHandler\Error\FatalError;
@@ -27,9 +32,10 @@ use Throwable;
  * The code around the app's own line closest to the throw is sent too, so an
  * exception from inside vendor/ shows the app code that led to it.
  *
- * Only the request's method, route, URL without its query string, user ID and
- * user agent are sent; never its headers, cookies, input or session. Stack
- * frames carry file, line and function, never their arguments.
+ * Only the request's method, route, URL (without its query string or secrets, such
+ * as a password-reset token), user ID and user agent are sent; never its headers,
+ * cookies, input or session. Stack frames carry file, line and function, never
+ * their arguments, and a failed query is sent without its values.
  *
  * An exception the app catches and handles itself can still be sent with
  * `TrafficBeacon::report($exception)`; it is marked as handled.
@@ -60,6 +66,11 @@ class IssueReporter
      */
     private array $pending = [];
 
+    private readonly DashboardClient $dashboard;
+
+    /** The queued job a worker is running, or has just run. */
+    private ?string $job = null;
+
     private bool $capturing = false;
 
     /** Set once the flush hooks are in place, so manual reports are sent too. */
@@ -71,13 +82,14 @@ class IssueReporter
     public function __construct(
         private readonly Application $app,
         private readonly array $config,
-    ) {}
+    ) {
+        $this->dashboard = new DashboardClient($config);
+    }
 
     public function enabled(): bool
     {
         return (bool) ($this->config['capture_exceptions'] ?? true)
-            && filled($this->config['endpoint'] ?? null)
-            && filled($this->config['token'] ?? null);
+            && $this->dashboard->configured();
     }
 
     /**
@@ -88,6 +100,29 @@ class IssueReporter
     public function listen(): void
     {
         $this->listening = true;
+    }
+
+    /**
+     * Note the job a worker starts, to name it if it crashes. The worker reports the
+     * exception after the job's own events, so it's remembered until the worker moves on.
+     */
+    public function jobStarting(JobProcessing $event): void
+    {
+        // A job on the sync connection runs inside the request that dispatched it.
+        if ($event->connectionName === 'sync') {
+            return;
+        }
+
+        try {
+            $this->job = Text::clean($event->job->resolveName(), 255);
+        } catch (Throwable) {
+            $this->job = null;
+        }
+    }
+
+    public function jobEnded(): void
+    {
+        $this->job = null;
     }
 
     /**
@@ -159,7 +194,10 @@ class IssueReporter
     }
 
     /**
-     * Send the held reports in one request. A failure drops them.
+     * Send the held reports in one request. When the dashboard can't take them now they are
+     * kept on disk and sent later.
+     *
+     * @return int How many the dashboard took just now.
      */
     public function flush(): int
     {
@@ -170,32 +208,13 @@ class IssueReporter
         $issues = array_values($this->pending);
         $this->pending = [];
 
-        try {
-            $response = Http::withToken((string) $this->config['token'])
-                ->acceptJson()
-                ->connectTimeout(1)
-                ->timeout(max(1, (int) $this->config['timeout']))
-                ->post($this->endpoint(), ['issues' => $issues]);
-
-            if ($response->failed()) {
-                Log::warning('Traffic beacon issues rejected by the dashboard.', [
-                    'status' => $response->status(),
-                    'issues' => count($issues),
-                    'hint' => $response->status() === 401 ? 'Check TRAFFIC_BEACON_TOKEN.' : null,
-                ]);
-
-                return 0;
-            }
-
-            return count($issues);
-        } catch (Throwable $exception) {
-            Log::warning('Traffic beacon issues could not be sent.', [
-                'issues' => count($issues),
-                'error' => $exception->getMessage(),
-            ]);
-
+        if ($this->dashboard->deliver('issues', ['issues' => $issues]) !== Delivery::Sent) {
             return 0;
         }
+
+        $this->dashboard->resend();
+
+        return count($issues);
     }
 
     /**
@@ -214,9 +233,7 @@ class IssueReporter
      */
     public function endpoint(): string
     {
-        $endpoint = $this->config['issues_endpoint'] ?? null;
-
-        return filled($endpoint) ? (string) $endpoint : rtrim((string) $this->config['endpoint'], '/').'/issues';
+        return $this->dashboard->endpoint('issues');
     }
 
     /**
@@ -228,8 +245,8 @@ class IssueReporter
 
         for ($cause = $exception->getPrevious(); $cause !== null && count($previous) < self::MAX_PREVIOUS; $cause = $cause->getPrevious()) {
             $previous[] = [
-                'class' => get_class($cause),
-                'message' => Str::limit($cause->getMessage(), 1000, ''),
+                'class' => Text::className(get_class($cause)),
+                'message' => Text::clean(ExceptionMessage::ofCause($cause, $exception), 1000),
                 'file' => $this->relativePath($cause->getFile()),
                 'line' => $cause->getLine(),
             ];
@@ -238,8 +255,8 @@ class IssueReporter
         $trace = $this->frames($exception);
 
         return [
-            'class' => get_class($exception),
-            'message' => Str::limit($exception->getMessage(), 2000, ''),
+            'class' => Text::className(get_class($exception)),
+            'message' => Text::clean(ExceptionMessage::for($exception), 2000),
             'code' => Str::limit((string) $exception->getCode(), 50, ''),
             'file' => $file,
             'line' => $exception->getLine(),
@@ -278,8 +295,8 @@ class IssueReporter
             $frames[] = [
                 'file' => $file,
                 'line' => isset($location['line']) ? (int) $location['line'] : null,
-                'class' => isset($trace[$index]['class']) ? (string) $trace[$index]['class'] : null,
-                'function' => isset($trace[$index]['function']) ? (string) $trace[$index]['function'] : null,
+                'class' => isset($trace[$index]['class']) ? Text::className((string) $trace[$index]['class']) : null,
+                'function' => isset($trace[$index]['function']) ? Text::clean((string) $trace[$index]['function'], 255) : null,
                 'app' => $file !== null && ! str_starts_with($file, 'vendor/') && ! str_contains($file, '/vendor/'),
             ];
         }
@@ -334,7 +351,7 @@ class IssueReporter
             'line' => $line,
             'start' => $start,
             'lines' => array_map(
-                fn (string $code): string => Str::limit($code, 300, ''),
+                fn (string $code): string => Text::clean($code, 300),
                 array_slice($lines, $start - 1, self::SNIPPET_RADIUS * 2 + 1),
             ),
         ];
@@ -356,17 +373,17 @@ class IssueReporter
             $argv = $_SERVER['argv'] ?? [];
 
             // Only the command's name: its arguments could hold anything.
-            return ['type' => 'command', 'command' => is_array($argv) && isset($argv[1]) ? Str::limit((string) $argv[1], 200, '') : null];
+            return ['type' => 'command', 'command' => is_array($argv) && isset($argv[1]) ? Text::clean((string) $argv[1], 200) : null, 'job' => $this->job];
         }
 
         return [
             'type' => 'request',
             'method' => $request->getMethod(),
-            'url' => Str::limit($request->url(), 500, ''),
-            'route' => is_object($route) ? '/'.ltrim($route->uri(), '/') : null,
-            'route_name' => is_object($route) ? $route->getName() : null,
+            'url' => VisitedPath::url($request),
+            'route' => is_object($route) ? Text::clean('/'.ltrim($route->uri(), '/'), 500) : null,
+            'route_name' => is_object($route) ? Text::clean((string) $route->getName(), 255) ?: null : null,
             'user_id' => $this->userId(),
-            'user_agent' => Str::limit((string) $request->userAgent(), 300, '') ?: null,
+            'user_agent' => Text::clean((string) $request->userAgent(), 300) ?: null,
         ];
     }
 
@@ -394,7 +411,7 @@ class IssueReporter
     {
         $base = rtrim($this->app->basePath(), '/').'/';
 
-        return str_starts_with($path, $base) ? substr($path, strlen($base)) : $path;
+        return Text::clean(str_starts_with($path, $base) ? substr($path, strlen($base)) : $path, 500);
     }
 
     private function store(): Repository
