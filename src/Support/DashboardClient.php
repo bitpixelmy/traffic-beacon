@@ -12,7 +12,7 @@ use Throwable;
 /**
  * Hands reports to the dashboard's ingest endpoints with the site's token.
  *
- * - **When the dashboard can't take them**, crash, job and schedule reports are kept as
+ * - **When the dashboard can't take them**, crash, job, schedule and security reports are kept as
  *   files on this server's disk, and sent once it can. Each carries an ID, so a report the
  *   dashboard did take, but was too slow to confirm, isn't counted twice.
  * - **An outage costs the site next to nothing**: after a failure nothing is sent for a
@@ -78,7 +78,7 @@ final class DashboardClient
     /**
      * Send a report, and keep it for later when the dashboard can't take it now.
      *
-     * @param  'issues'|'jobs'|'schedule'  $kind
+     * @param  'issues'|'jobs'|'schedule'|'security'  $kind
      * @param  array<string, mixed>  $payload
      */
     public function deliver(string $kind, array $payload): Delivery
@@ -105,7 +105,7 @@ final class DashboardClient
         }
 
         $what = $kind === 'traffic' ? 'batch' : $kind;
-        $count = ['traffic' => 'beacons', 'issues' => 'issues', 'jobs' => 'jobs'][$kind] ?? null;
+        $count = ['traffic' => 'beacons', 'issues' => 'issues', 'jobs' => 'jobs', 'security' => 'security'][$kind] ?? null;
         $context = $count === null ? [] : [$count => count((array) ($payload[$count] ?? []))];
 
         try {
@@ -250,7 +250,7 @@ final class DashboardClient
     private function attempt(string $kind, array $payload, string $id): Delivery
     {
         $delivery = $this->post($kind, $payload, $id);
-        $items = in_array($kind, ['issues', 'jobs'], true) ? array_values((array) ($payload[$kind] ?? [])) : [];
+        $items = in_array($kind, ['issues', 'jobs', 'security'], true) ? array_values((array) ($payload[$kind] ?? [])) : [];
 
         if ($delivery !== Delivery::Invalid || count($items) < 2) {
             return $delivery;

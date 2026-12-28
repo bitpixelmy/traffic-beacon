@@ -50,11 +50,19 @@ final class VisitedPath
      */
     public static function url(Request $request): string
     {
-        $path = self::fromRoute($request) ?? '/'.implode('/', array_map(
-            fn (string $segment): string => preg_match(self::SECRET_SEGMENT, $segment) === 1 ? '{hidden}' : $segment,
-            explode('/', trim($request->getPathInfo(), '/')),
-        ));
+        $path = self::path($request);
 
         return Text::clean($request->getSchemeAndHttpHost().$request->getBaseUrl().($path === '/' ? '' : $path), 500);
+    }
+
+    /**
+     * The path that was opened, whether or not the site has such a page, never the query string.
+     */
+    public static function path(Request $request): string
+    {
+        return Text::clean(self::fromRoute($request) ?? '/'.implode('/', array_map(
+            fn (string $segment): string => preg_match(self::SECRET_SEGMENT, $segment) === 1 ? '{hidden}' : $segment,
+            explode('/', trim($request->getPathInfo(), '/')),
+        )), 500);
     }
 }

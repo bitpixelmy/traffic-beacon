@@ -25,7 +25,13 @@ use Throwable;
  *   dropped first. Both are O(1) per request, so sites without Redis can run
  *   the beacon under real traffic too.
  *
+ * A second buffer, of kind "security", holds signs of attacks (SecurityReporter) apart from
+ * the traffic. The same event many times over is sent as one with a count, and unlike
+ * beacons those the dashboard can't take are kept until it can.
+ *
  * Nothing here ever throws: the beacon must never be able to break the site.
+ *
+ * @phpstan-import-type SecurityEvent from SecurityReporter
  *
  * @phpstan-type Beacon array{method: string, status: int, path: string, duration_ms: int, ip: string|null, timestamp: int, geo?: array<string, float|string>, user?: array<string, string>, url?: string}
  */
@@ -77,14 +83,15 @@ class BeaconBuffer
 
     /**
      * @param  array<string, mixed>  $config
+     * @param  'traffic'|'security'  $kind
      */
-    public function __construct(private readonly array $config)
+    public function __construct(private readonly array $config, private readonly string $kind = 'traffic')
     {
         $this->dashboard = new DashboardClient($config);
     }
 
     /**
-     * @param  Beacon  $beacon
+     * @param  Beacon|SecurityEvent  $beacon
      */
     public function push(array $beacon): void
     {
@@ -169,7 +176,7 @@ class BeaconBuffer
             $interval = max(1, (int) $this->config['flush_interval']);
 
             if ($this->redis()) {
-                if ($this->store()->add(self::FLUSHED_KEY, true, $interval)) {
+                if ($this->store()->add($this->key(self::FLUSHED_KEY), true, $interval)) {
                     $this->flushAll();
                 }
 
@@ -194,7 +201,7 @@ class BeaconBuffer
     }
 
     /**
-     * Send every buffered beacon now. Failed batches are dropped rather than
+     * Send everything buffered now. Failed batches of beacons are dropped rather than
      * retried, and the first failure drops the rest of this flush too, so a
      * dashboard outage costs one request's timeout per flush, not one per batch.
      */
@@ -203,8 +210,13 @@ class BeaconBuffer
         $beacons = $this->safely(fn (): array => $this->take()) ?? [];
         $sent = 0;
 
-        foreach (array_chunk($beacons, max(1, (int) $this->config['batch_size'])) as $batch) {
-            if ($this->dashboard->post('traffic', ['beacons' => $batch], force: true) !== Delivery::Sent) {
+        foreach (array_chunk($beacons, max(1, $this->kind === 'security' ? min(500, (int) $this->config['batch_size']) : (int) $this->config['batch_size'])) as $batch) {
+            if ($this->send($batch) !== Delivery::Sent) {
+                // Each batch of security events is kept for later by itself.
+                if ($this->kind === 'security') {
+                    continue;
+                }
+
                 if ($skipped = count($beacons) - $sent - count($batch)) {
                     Log::warning('Traffic beacon skipped the rest of a flush after a failed batch.', ['beacons' => $skipped]);
                 }
@@ -216,6 +228,35 @@ class BeaconBuffer
         }
 
         return new FlushResult(taken: count($beacons), sent: $sent);
+    }
+
+    /**
+     * @param  list<array<mixed>>  $batch
+     */
+    private function send(array $batch): Delivery
+    {
+        return $this->kind === 'security'
+            ? $this->dashboard->deliver('security', ['security' => $this->combined($batch)])
+            : $this->dashboard->post('traffic', ['beacons' => $batch], force: true);
+    }
+
+    /**
+     * Events that are the same but for the second they happened in, as one with their count.
+     *
+     * @param  list<array<mixed>>  $events
+     * @return list<array<mixed>>
+     */
+    private function combined(array $events): array
+    {
+        $combined = [];
+
+        foreach ($events as $event) {
+            $key = json_encode(array_diff_key($event, ['hits' => true, 'timestamp' => true])) ?: '';
+            $hits = ($combined[$key]['hits'] ?? 0) + (int) ($event['hits'] ?? 1);
+            $combined[$key] = [...$event, 'hits' => $hits];
+        }
+
+        return array_values($combined);
     }
 
     /**
@@ -325,7 +366,7 @@ class BeaconBuffer
 
     private function spoolDirectory(): string
     {
-        $directory = rtrim((string) ($this->config['spool_path'] ?? storage_path('framework/cache/traffic-beacon')), '/');
+        $directory = rtrim((string) ($this->config['spool_path'] ?? storage_path('framework/cache/traffic-beacon')), '/').($this->kind === 'traffic' ? '' : '/'.$this->kind);
 
         if (! is_dir($directory)) {
             @mkdir($directory, 0775, true);
@@ -353,7 +394,12 @@ class BeaconBuffer
     {
         $store = $this->store()->getStore();
 
-        return ($store instanceof RedisStore ? $store->getPrefix() : '').self::KEY;
+        return ($store instanceof RedisStore ? $store->getPrefix() : '').$this->key(self::KEY);
+    }
+
+    private function key(string $key): string
+    {
+        return $this->kind === 'traffic' ? $key : $key.':'.$this->kind;
     }
 
     private function store(): Repository

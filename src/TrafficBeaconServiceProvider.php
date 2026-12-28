@@ -5,7 +5,11 @@ namespace Bitpixel\TrafficBeacon;
 use Bitpixel\TrafficBeacon\Console\FlushBeacons;
 use Bitpixel\TrafficBeacon\Console\TestBeacon;
 use Bitpixel\TrafficBeacon\Middleware\RecordTrafficBeacon;
+use Bitpixel\TrafficBeacon\Middleware\WatchForAttacks;
 use Bitpixel\TrafficBeacon\Support\DashboardClient;
+use Illuminate\Auth\Events\Attempting;
+use Illuminate\Auth\Events\Failed;
+use Illuminate\Auth\Events\Login;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Events\ScheduledBackgroundTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskFailed;
@@ -37,6 +41,8 @@ use Throwable;
  *
  * In the console, it also counts the queued jobs the workers run and reports the
  * scheduler's tasks and runs, for the dashboard's Jobs tab.
+ *
+ * A second middleware and the sign-in events watch for attacks, for its Security page.
  */
 class TrafficBeaconServiceProvider extends ServiceProvider
 {
@@ -48,6 +54,7 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         $this->app->singleton(IssueReporter::class, fn ($app) => new IssueReporter($app, $app['config']['traffic-beacon']));
         $this->app->singleton(JobReporter::class, fn ($app) => new JobReporter($app['config']['traffic-beacon']));
         $this->app->singleton(ScheduleReporter::class, fn ($app) => new ScheduleReporter($app, $app['config']['traffic-beacon']));
+        $this->app->singleton(SecurityReporter::class, fn ($app) => new SecurityReporter($app['config']['traffic-beacon']));
         $this->app->singleton(RecordTrafficBeacon::class, fn ($app) => new RecordTrafficBeacon(
             $app->make(BeaconBuffer::class),
             $app['config']['traffic-beacon'],
@@ -73,6 +80,7 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         $this->app->make(Kernel::class)->pushMiddleware(RecordTrafficBeacon::class);
 
         $this->captureExceptions();
+        $this->watchForAttacks();
 
         if (! $this->app->runningInConsole()) {
             return;
@@ -88,9 +96,10 @@ class TrafficBeaconServiceProvider extends ServiceProvider
             // The lock lasts a minute: the default 24 hours would stop flushing
             // for a day if a flush is killed.
             $this->callAfterResolving(Schedule::class, function (Schedule $schedule): void {
-                $schedule->call(function (BeaconBuffer $buffer): void {
+                $schedule->call(function (BeaconBuffer $buffer, SecurityReporter $security): void {
                     if (! (new DashboardClient(config('traffic-beacon')))->paused()) {
                         $buffer->flush();
+                        $security->flush();
                     }
                 })
                     ->name('traffic-beacon:flush')
@@ -98,6 +107,21 @@ class TrafficBeaconServiceProvider extends ServiceProvider
                     ->withoutOverlapping(1);
             });
         }
+    }
+
+    private function watchForAttacks(): void
+    {
+        $security = $this->app->make(SecurityReporter::class);
+
+        if (! $security->enabled()) {
+            return;
+        }
+
+        $this->app->make(Kernel::class)->pushMiddleware(WatchForAttacks::class);
+
+        Event::listen(Attempting::class, [$security, 'attempting']);
+        Event::listen(Failed::class, [$security, 'signInFailed']);
+        Event::listen(Login::class, [$security, 'signedIn']);
     }
 
     /**

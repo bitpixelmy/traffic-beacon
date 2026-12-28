@@ -4,6 +4,7 @@ namespace Bitpixel\TrafficBeacon\Middleware;
 
 use Bitpixel\TrafficBeacon\BeaconBuffer;
 use Bitpixel\TrafficBeacon\Support\VisitedPath;
+use Bitpixel\TrafficBeacon\Support\Visitor;
 use Closure;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Http\Request;
@@ -82,7 +83,7 @@ class RecordTrafficBeacon
             'status' => $response->getStatusCode(),
             'path' => $this->pathGroup($request),
             'duration_ms' => (int) round((microtime(true) - $this->startedAt($request)) * 1000),
-            'ip' => $this->visitorIp($request),
+            'ip' => Visitor::ip($request, $this->config),
             'timestamp' => time(),
         ];
 
@@ -134,28 +135,6 @@ class RecordTrafficBeacon
         $requestTime = (float) $request->server('REQUEST_TIME_FLOAT', 0);
 
         return $requestTime > 0 && $requestTime <= $handledAt && $handledAt - $requestTime < 5 ? $requestTime : $handledAt;
-    }
-
-    /**
-     * The visitor's IP. By default this is Laravel's `$request->ip()`, which is only
-     * the real visitor when the site trusts its proxies (TrustProxies). Sites behind
-     * Cloudflare or a load balancer can instead name the header the proxy sets,
-     * e.g. TRAFFIC_BEACON_IP_HEADER=CF-Connecting-IP. Only set it when every request
-     * really comes through that proxy, because clients can forge headers.
-     */
-    private function visitorIp(Request $request): ?string
-    {
-        $header = $this->config['ip_header'] ?? null;
-
-        if (is_string($header) && $header !== '') {
-            $value = trim(explode(',', (string) $request->header($header))[0]);
-
-            if (filter_var($value, FILTER_VALIDATE_IP) !== false) {
-                return $value;
-            }
-        }
-
-        return $request->ip();
     }
 
     private function isBot(Request $request): bool
@@ -230,10 +209,7 @@ class RecordTrafficBeacon
      */
     private function cloudflareLocation(Request $request): ?array
     {
-        $viaCloudflare = $request->isFromTrustedProxy()
-            || strcasecmp((string) ($this->config['ip_header'] ?? ''), 'CF-Connecting-IP') === 0;
-
-        if (! $viaCloudflare) {
+        if (! Visitor::cameThroughCloudflare($request, $this->config)) {
             return null;
         }
 

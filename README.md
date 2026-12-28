@@ -40,7 +40,7 @@ composer config repositories.traffic-beacon vcs https://github.com/bitpixelmy/tr
 ### 2. Install the package
 
 ```bash
-composer require bitpixel/traffic-beacon:^0.2.1
+composer require bitpixel/traffic-beacon:^0.3.0
 ```
 
 The repository is public, so no GitHub token or Composer authentication is needed.
@@ -109,6 +109,8 @@ It checks that the beacon is on and that each of the dashboard's endpoints can b
 | `TRAFFIC_BEACON_TRACK_SCHEDULE` | `true` | Report the scheduler's tasks and runs, for the Jobs tab. |
 | `TRAFFIC_BEACON_JOBS_ENDPOINT` | endpoint + `/jobs` | Where job counts are sent. |
 | `TRAFFIC_BEACON_SCHEDULE_ENDPOINT` | endpoint + `/schedule` | Where the scheduler's reports are sent. |
+| `TRAFFIC_BEACON_TRACK_SECURITY` | `true` | Report signs of an attack, for the Security page. See [below](#attack-detection). |
+| `TRAFFIC_BEACON_SECURITY_ENDPOINT` | endpoint + `/security` | Where they are sent. |
 
 ### Scheduled flush (optional)
 
@@ -220,6 +222,27 @@ From v0.2.0 the beacon also reports the work the site does in the background, fo
 - **What the dashboard does with it:** it alerts when jobs keep failing, a task fails, a task hasn't started when it should have, or the scheduler stops reporting.
 - **Upgrading:** restart the queue workers (`php artisan queue:restart`) so they load the new code. Sites that published `config/traffic-beacon.php` should add the `track_jobs` and `track_schedule` keys, or republish it.
 
+## Attack detection
+
+From v0.3.0 the beacon also reports signs of an attack, for the dashboard's **Security** page. It only watches: it never blocks or changes a request, and checks each one after the visitor has their answer.
+
+| Reported | When |
+| --- | --- |
+| Probing | A request for something only attackers look for, such as `/.env`, `/.git/config` or `/wp-login.php` |
+| Injection | SQL, script or code injection, or `../` paths, in the address, user agent or referrer |
+| Attack tools | A tool that names itself, such as sqlmap or Nikto |
+| Scanning | 20 pages that don't exist, opened by one IP within 5 minutes |
+| Password guessing | 10 failed sign-ins within 15 minutes, from one IP, or at one account from many IPs |
+| Possible break-in | A password sign-in that works after 10 failed ones from the same IP |
+
+- **What is sent:** the kind of attack, IP, country (behind Cloudflare), method, status, path and time. Never the query string, a form's contents, a password or which account was tried.
+- **Below those limits nothing is sent,** so a mistyped password or a broken link stays on the site. They are in the `security` part of the published config.
+- **Sign-ins** are seen through Laravel's own `Attempting`, `Failed` and `Login` events. A site that checks passwords by itself, without `Auth::attempt()`, isn't covered. Where a second step such as an emailed code follows the password, a break-in may not be recognised.
+- **Only what reaches Laravel is seen.** Requests the web server answers by itself, such as existing files, aren't.
+- **IPs are personal data,** so mention this in the site's privacy policy. Set [the real visitor IP](#real-visitor-ips-behind-a-proxy) first, or every attack seems to come from the proxy.
+
+`TRAFFIC_BEACON_TRACK_SECURITY=false` turns it off.
+
 ## Laravel Octane
 
 The beacon also works under Laravel Octane: request duration is measured per request, not from when the worker started.
@@ -240,6 +263,10 @@ The Redis tests run when a Redis server is reachable on `127.0.0.1:6379` (or `RE
 Proprietary. This package is only for BitPixel's own sites. The repository is public so sites can install it without a GitHub token, but that doesn't grant a licence to use it anywhere else. See [LICENSE](LICENSE).
 
 ## Changelog
+
+### v0.3.0
+- **Attack detection:** probing, injection, attack tools, scanning, password guessing and possible break-ins are reported to the dashboard's Security page. It only watches and never blocks. `TRAFFIC_BEACON_TRACK_SECURITY=false` turns it off.
+- **Upgrading:** update the dashboard first; an older one has no Security page and turns the reports away. Attackers' IPs are sent, so mention it in the site's privacy policy. A published config doesn't need changing.
 
 ### v0.2.1
 - **Privacy: no more secrets in crash reports.** The URL of a page that crashed keeps placeholders for secret route parameters, as traffic already did. Before, a crash on a password-reset page sent its token.

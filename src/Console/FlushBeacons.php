@@ -3,6 +3,7 @@
 namespace Bitpixel\TrafficBeacon\Console;
 
 use Bitpixel\TrafficBeacon\BeaconBuffer;
+use Bitpixel\TrafficBeacon\SecurityReporter;
 use Bitpixel\TrafficBeacon\Support\DashboardClient;
 use Illuminate\Console\Command;
 
@@ -12,9 +13,10 @@ class FlushBeacons extends Command
 
     protected $description = 'Send buffered traffic beacons to the dashboard';
 
-    public function handle(BeaconBuffer $buffer): int
+    public function handle(BeaconBuffer $buffer, SecurityReporter $security): int
     {
         $result = $buffer->flush();
+        $security->flush();
 
         $resent = (new DashboardClient(config('traffic-beacon')))->resend();
 

@@ -174,4 +174,33 @@ return [
 
     'schedule_endpoint' => env('TRAFFIC_BEACON_SCHEDULE_ENDPOINT'),
 
+    /*
+    | Signs of an attack, for the dashboard's Security page: requests for files
+    | only attackers look for, SQL or script injection in the address, known
+    | attack tools, scanning and password guessing:
+    | TRAFFIC_BEACON_TRACK_SECURITY=true|false. It only watches and never blocks
+    | anyone. The visitor's IP is sent, so mention it in the site's privacy
+    | policy; form contents, passwords and the account tried never are.
+    */
+
+    'track_security' => filter_var(env('TRAFFIC_BEACON_TRACK_SECURITY', true), FILTER_VALIDATE_BOOLEAN),
+
+    /*
+    | Scanning and password guessing are only reported once one visitor (or, for
+    | passwords, one account) reaches this many within this many minutes. They
+    | are counted in `cache_store`.
+    */
+
+    'security' => [
+        'scan' => ['limit' => 20, 'minutes' => 5],
+        'password_guessing' => ['limit' => 10, 'minutes' => 15],
+    ],
+
+    /*
+    | Where they are sent. Leave empty to use the traffic endpoint with
+    | "/security" added.
+    */
+
+    'security_endpoint' => env('TRAFFIC_BEACON_SECURITY_ENDPOINT'),
+
 ];

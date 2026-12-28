@@ -38,6 +38,7 @@ class TestBeacon extends Command
             'issues' => $config['capture_exceptions'] ?? true,
             'jobs' => $config['track_jobs'] ?? true,
             'schedule' => $config['track_schedule'] ?? true,
+            'security' => $config['track_security'] ?? true,
         ]));
         $passed = true;
 
