@@ -1,12 +1,14 @@
 # BitPixel Traffic Beacon
 
-Reports anonymised request beacons from a Laravel site to the BitPixel Deployment Monitor, so its visitors show up live on the dashboard's globe. It also reports the site's crashes (exceptions) to the dashboard's **Issues** tab.
+Reports anonymised request beacons from a Laravel site to the BitPixel Deployment Monitor, so its visitors show up live on the dashboard's globe. It also reports the site's crashes, background jobs and scheduled tasks, signs of an attack, and which packages it runs.
 
 - **Global middleware**: it registers itself, so no code changes are needed.
 - **Reports the matched route pattern** (e.g. `/posts/{post}`), the status, the duration and the visitor IP. It never sends query strings, and only sends the concrete URL (with its IDs) when the site turns on real URLs, or for a signed-in user's request when user tracking is on. The dashboard uses the IP to look up a city and shows it in its incoming feed; it keeps each request for 2 days, then deletes it.
 - **Runs after the response is sent** and never throws, so it can't slow down or break the site.
 - **Batches beacons** and sends them at most every 5 seconds.
 - **Reports exceptions** the site's exception handler reports, with their stack trace, to the Issues tab. See [Crash reporting](#crash-reporting).
+- **Reports queued jobs and scheduled tasks** to the Jobs tab. See [Jobs and scheduled tasks](#jobs-and-scheduled-tasks).
+- **Reports signs of an attack**, and once a day the site's public Composer packages, to the Security tab. It only watches, and never blocks. See [Attack detection](#attack-detection).
 
 ## Requirements
 
@@ -40,7 +42,7 @@ composer config repositories.traffic-beacon vcs https://github.com/bitpixelmy/tr
 ### 2. Install the package
 
 ```bash
-composer require bitpixel/traffic-beacon:^0.3.0
+composer require bitpixel/traffic-beacon:^0.4.0
 ```
 
 The repository is public, so no GitHub token or Composer authentication is needed.
@@ -78,13 +80,7 @@ TRAFFIC_BEACON_ISSUES_ENDPOINT=
 TRAFFIC_BEACON_ISSUE_THROTTLE=10
 ```
 
-### 3. Check it
-
-```bash
-php artisan traffic-beacon:test
-```
-
-It checks that the beacon is on and that each of the dashboard's endpoints can be reached and takes the token. Nothing is reported.
+Every setting:
 
 | Env | Default | Purpose |
 | --- | --- | --- |
@@ -113,6 +109,14 @@ It checks that the beacon is on and that each of the dashboard's endpoints can b
 | `TRAFFIC_BEACON_SECURITY_ENDPOINT` | endpoint + `/security` | Where they are sent. |
 | `TRAFFIC_BEACON_TRACK_PACKAGES` | `true` | Send the site's public Composer packages once a day. See [below](#installed-packages). |
 | `TRAFFIC_BEACON_PACKAGES_ENDPOINT` | endpoint + `/packages` | Where they are sent. |
+
+### 3. Check it
+
+```bash
+php artisan traffic-beacon:test
+```
+
+It checks that the beacon is on and that each of the dashboard's endpoints can be reached and takes the token. Nothing is reported.
 
 ### Scheduled flush (optional)
 
