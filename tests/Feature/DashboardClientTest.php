@@ -138,7 +138,7 @@ it('checks each endpoint without reporting anything', function () {
 
     $this->artisan('traffic-beacon:test')->expectsOutputToContain('This site can report to the dashboard.')->assertSuccessful();
 
-    Http::assertSentCount(5);
+    Http::assertSentCount(6);
     Http::assertNotSent(fn (Request $request): bool => $request->data() !== []);
 });
 

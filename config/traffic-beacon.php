@@ -186,14 +186,19 @@ return [
     'track_security' => filter_var(env('TRAFFIC_BEACON_TRACK_SECURITY', true), FILTER_VALIDATE_BOOLEAN),
 
     /*
-    | Scanning and password guessing are only reported once one visitor (or, for
-    | passwords, one account) reaches this many within this many minutes. They
-    | are counted in `cache_store`.
+    | These are only reported once one visitor (or, for passwords, one account)
+    | reaches this many within this many minutes: pages that don't exist, failed
+    | sign-ins, different accounts signed in to, different numbered records
+    | (/orders/42) refused, and sign-ups or password resets. They are counted
+    | in `cache_store`.
     */
 
     'security' => [
         'scan' => ['limit' => 20, 'minutes' => 5],
         'password_guessing' => ['limit' => 10, 'minutes' => 15],
+        'many_accounts' => ['limit' => 10, 'minutes' => 60],
+        'record_guessing' => ['limit' => 20, 'minutes' => 10],
+        'form_flood' => ['limit' => 10, 'minutes' => 60],
     ],
 
     /*
@@ -202,5 +207,20 @@ return [
     */
 
     'security_endpoint' => env('TRAFFIC_BEACON_SECURITY_ENDPOINT'),
+
+    /*
+    | Send the names and versions of the site's public Composer packages once a
+    | day, so the dashboard can point out those with a known security hole.
+    | Private packages are never sent: TRAFFIC_BEACON_TRACK_PACKAGES=true|false.
+    */
+
+    'track_packages' => filter_var(env('TRAFFIC_BEACON_TRACK_PACKAGES', true), FILTER_VALIDATE_BOOLEAN),
+
+    /*
+    | Where they are sent. Leave empty to use the traffic endpoint with
+    | "/packages" added.
+    */
+
+    'packages_endpoint' => env('TRAFFIC_BEACON_PACKAGES_ENDPOINT'),
 
 ];

@@ -111,6 +111,8 @@ It checks that the beacon is on and that each of the dashboard's endpoints can b
 | `TRAFFIC_BEACON_SCHEDULE_ENDPOINT` | endpoint + `/schedule` | Where the scheduler's reports are sent. |
 | `TRAFFIC_BEACON_TRACK_SECURITY` | `true` | Report signs of an attack, for the Security page. See [below](#attack-detection). |
 | `TRAFFIC_BEACON_SECURITY_ENDPOINT` | endpoint + `/security` | Where they are sent. |
+| `TRAFFIC_BEACON_TRACK_PACKAGES` | `true` | Send the site's public Composer packages once a day. See [below](#installed-packages). |
+| `TRAFFIC_BEACON_PACKAGES_ENDPOINT` | endpoint + `/packages` | Where they are sent. |
 
 ### Scheduled flush (optional)
 
@@ -234,14 +236,39 @@ From v0.3.0 the beacon also reports signs of an attack, for the dashboard's **Se
 | Scanning | 20 pages that don't exist, opened by one IP within 5 minutes |
 | Password guessing | 10 failed sign-ins within 15 minutes, from one IP, or at one account from many IPs |
 | Possible break-in | A password sign-in that works after 10 failed ones from the same IP |
+| Many accounts, one IP | 10 different accounts signed in to with a password within an hour, from one IP |
+| Guessing record numbers | 20 different numbered records, such as `/orders/42`, refused (403 or 404) to one IP within 10 minutes |
+| Form flood | 10 sign-ups, or 10 password resets, from one IP within an hour |
+| Admin sign-in | Every sign-in by an admin, once the site [says who they are](#admin-sign-ins) |
 
-- **What is sent:** the kind of attack, IP, country (behind Cloudflare), method, status, path and time. Never the query string, a form's contents, a password or which account was tried.
+- **What is sent:** the kind of attack, IP, country (behind Cloudflare), method, status, path and time. Never the query string, a form's contents, a password or which account was tried. An admin's account is sent as a scrambled code that can't be turned back into a name or ID.
 - **Below those limits nothing is sent,** so a mistyped password or a broken link stays on the site. They are in the `security` part of the published config.
 - **Sign-ins** are seen through Laravel's own `Attempting`, `Failed` and `Login` events. A site that checks passwords by itself, without `Auth::attempt()`, isn't covered. Where a second step such as an emailed code follows the password, a break-in may not be recognised.
 - **Only what reaches Laravel is seen.** Requests the web server answers by itself, such as existing files, aren't.
 - **IPs are personal data,** so mention this in the site's privacy policy. Set [the real visitor IP](#real-visitor-ips-behind-a-proxy) first, or every attack seems to come from the proxy.
 
 `TRAFFIC_BEACON_TRACK_SECURITY=false` turns it off.
+
+### Admin sign-ins
+
+The dashboard can alert when an admin signs in from a country they never signed in from before, which can mean a stolen password. Tell the beacon who the site's admins are, in the `boot()` method of `AppServiceProvider`:
+
+```php
+use App\Models\User;
+use Bitpixel\TrafficBeacon\SecurityReporter;
+
+SecurityReporter::adminsAre(fn (User $user): bool => $user->is_admin);
+```
+
+Without this, no admin sign-in is reported.
+
+### Installed packages
+
+From v0.4.0 the beacon sends the names and versions of the site's Composer packages once a day and after they change, so the dashboard can point out those with a known security hole. Only packages from packagist.org are sent: private ones, and those from another source, never are. `TRAFFIC_BEACON_TRACK_PACKAGES=false` turns it off.
+
+### The dashboard's own checks
+
+Once a day the dashboard opens a few addresses such as `/.env`, to check that the site doesn't give them away. It signs those requests, so the beacon doesn't report them as an attack or count them as traffic.
 
 ## Laravel Octane
 
@@ -263,6 +290,13 @@ The Redis tests run when a Redis server is reachable on `127.0.0.1:6379` (or `RE
 Proprietary. This package is only for BitPixel's own sites. The repository is public so sites can install it without a GitHub token, but that doesn't grant a licence to use it anywhere else. See [LICENSE](LICENSE).
 
 ## Changelog
+
+### v0.4.0
+- **More signs of an attack:** one IP signing in to many accounts, guessing record numbers, and floods of sign-ups or password resets.
+- **Admin sign-ins from a new country:** say who the site's admins are with `SecurityReporter::adminsAre()`.
+- **Installed packages** are sent once a day, so the dashboard can point out those with a known security hole. `TRAFFIC_BEACON_TRACK_PACKAGES=false` turns it off.
+- **The dashboard's own checks** for exposed files aren't reported as attacks.
+- **Upgrading:** update the dashboard first; an older one turns the new reports away. A published config doesn't need changing.
 
 ### v0.3.0
 - **Attack detection:** probing, injection, attack tools, scanning, password guessing and possible break-ins are reported to the dashboard's Security page. It only watches and never blocks. `TRAFFIC_BEACON_TRACK_SECURITY=false` turns it off.

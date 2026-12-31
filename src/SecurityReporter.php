@@ -2,16 +2,22 @@
 
 namespace Bitpixel\TrafficBeacon;
 
+use Bitpixel\TrafficBeacon\Support\DashboardCheck;
 use Bitpixel\TrafficBeacon\Support\DashboardClient;
 use Bitpixel\TrafficBeacon\Support\Text;
 use Bitpixel\TrafficBeacon\Support\ThreatDetector;
 use Bitpixel\TrafficBeacon\Support\VisitedPath;
 use Bitpixel\TrafficBeacon\Support\Visitor;
+use Closure;
 use Illuminate\Auth\Events\Attempting;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Auth\Events\Login;
+use Illuminate\Auth\Events\PasswordResetLinkSent;
+use Illuminate\Auth\Events\Registered;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
@@ -24,13 +30,18 @@ use Throwable;
  * - One request can be enough: an attack in its address, a file only attackers look for, or
  *   a tool that names itself (ThreatDetector).
  * - Others only show as a pattern, counted per visitor in the cache: many pages that don't
- *   exist, many failed sign-ins, and a sign-in that worked after many that didn't. Below
- *   the limits nothing is reported, so a mistyped password or a broken link stays private.
+ *   exist, many failed sign-ins, a sign-in that worked after many that didn't, sign-ins to
+ *   many accounts, many numbered records refused, and many sign-ups or password resets.
+ *   Below the limits nothing is reported, so a mistyped password or a broken link stays
+ *   private.
+ * - Admins' sign-ins are sent too, once the site says who its admins are (adminsAre), so the
+ *   dashboard can notice one from a country they never signed in from.
  *
  * What is sent: the kind of attack, the IP and country, the method, status, path (without
- * the query string) and time. Never a form's contents, a password, or which account was tried.
+ * the query string) and time. Never a form's contents, a password, or which account was
+ * tried. An admin's account is a hash that only tells it apart from the site's others.
  *
- * @phpstan-type SecurityEvent array{type: string, rule: string, ip: string, country: string|null, method: string, path: string, status: int|null, hits: int, timestamp: int}
+ * @phpstan-type SecurityEvent array{type: string, rule: string, ip: string, country: string|null, method: string, path: string, status: int|null, hits: int, timestamp: int, account?: string}
  */
 class SecurityReporter
 {
@@ -42,6 +53,25 @@ class SecurityReporter
     /** Crawlers that look up a site's old addresses for years after they are gone. */
     private const string SEARCH_ENGINES = '/googlebot|bingbot|duckduckbot|applebot|yandexbot|baiduspider|slurp/i';
 
+    /** Set on the request once its password reset was counted. */
+    private const string RESET_COUNTED = 'traffic_beacon.reset_counted';
+
+    /**
+     * How many within how many minutes, where a published config doesn't say.
+     *
+     * @var array<string, array{limit: int, minutes: int}>
+     */
+    private const array DEFAULT_LIMITS = [
+        'scan' => ['limit' => 20, 'minutes' => 5],
+        'password_guessing' => ['limit' => 10, 'minutes' => 15],
+        'many_accounts' => ['limit' => 10, 'minutes' => 60],
+        'record_guessing' => ['limit' => 20, 'minutes' => 10],
+        'form_flood' => ['limit' => 10, 'minutes' => 60],
+    ];
+
+    /** @var (Closure(Authenticatable): bool)|null */
+    private static ?Closure $isAdmin = null;
+
     private readonly BeaconBuffer $buffer;
 
     /**
@@ -50,6 +80,20 @@ class SecurityReporter
     public function __construct(private readonly array $config, private readonly ThreatDetector $detector = new ThreatDetector)
     {
         $this->buffer = new BeaconBuffer($config, 'security');
+    }
+
+    /**
+     * Say which of the site's users are admins, in a service provider's boot():
+     *
+     *     SecurityReporter::adminsAre(fn (User $user): bool => $user->is_admin);
+     *
+     * Without it no sign-in by an admin is reported.
+     *
+     * @param  (callable(Authenticatable): bool)|null  $callback
+     */
+    public static function adminsAre(?callable $callback): void
+    {
+        self::$isAdmin = $callback === null ? null : $callback(...);
     }
 
     public function enabled(): bool
@@ -65,13 +109,22 @@ class SecurityReporter
     public function inspect(Request $request, Response $response): void
     {
         $this->safely(function () use ($request, $response): void {
+            if (DashboardCheck::isGenuine($request, $this->config)) {
+                return;
+            }
+
             $status = $response->getStatusCode();
             $threat = $this->detector->detect($request);
 
             if ($threat !== null) {
                 $this->report($request, $threat['type'], $threat['rule'], $status);
-            } elseif ($status === 404 && $this->mayBeScanning($request)) {
-                $this->countTowards($request, 'scan', 'not_found', $this->visitorKey($request, 'missing'), $status);
+            } elseif (in_array($status, [403, 404], true) && $this->mayBeScanning($request)) {
+                $this->countRefusal($request, $status);
+            }
+
+            // Asked for an account that doesn't exist, which Laravel has no event for.
+            if ($request->isMethod('POST') && $this->routeOf($request)?->getName() === 'password.email') {
+                $this->countPasswordReset($request);
             }
 
             $this->buffer->flushIfDue();
@@ -103,8 +156,21 @@ class SecurityReporter
 
     public function signedIn(Login $event): void
     {
-        $this->safely(function (): void {
+        $this->safely(function () use ($event): void {
             $request = request();
+            $account = $this->accountHash($event);
+
+            // By itself, so a mistake in the site's own rule can't stop the checks below.
+            $this->safely(function () use ($request, $event, $account): void {
+                if (self::$isAdmin !== null && (self::$isAdmin)($event->user)) {
+                    $this->report($request, 'admin_sign_in', 'signed_in', account: $account);
+                }
+            });
+
+            if ($request->attributes->get(self::ATTEMPTING) && $this->isFirst($request, 'account:'.$account, 'many_accounts')) {
+                $this->countTowards($request, 'many_accounts', 'one_ip', $this->visitorKey($request, 'accounts'));
+            }
+
             $key = $this->visitorKey($request, 'failed');
 
             if ($key === null || ! $request->attributes->get(self::ATTEMPTING)) {
@@ -118,9 +184,71 @@ class SecurityReporter
         });
     }
 
+    public function signedUp(Registered $event): void
+    {
+        $this->safely(function (): void {
+            // Accounts made by a command or a queued job have no page they came from.
+            if ($this->routeOf(request()) !== null) {
+                $this->countTowards(request(), 'form_flood', 'sign_ups', $this->visitorKey(request(), 'sign-ups'));
+            }
+        });
+    }
+
+    public function passwordResetSent(PasswordResetLinkSent $event): void
+    {
+        $this->safely(function (): void {
+            if ($this->routeOf(request()) !== null) {
+                $this->countPasswordReset(request());
+            }
+        });
+    }
+
     public function flush(): FlushResult
     {
         return $this->buffer->flush();
+    }
+
+    /**
+     * Count a page that doesn't exist towards scanning, or a numbered record of a page that
+     * does (/orders/42) towards guessing record numbers, each record once.
+     */
+    private function countRefusal(Request $request, int $status): void
+    {
+        $route = $this->routeOf($request);
+        $numbers = array_filter($route?->hasParameters() ? $route->originalParameters() : [], fn (mixed $value): bool => is_scalar($value) && ctype_digit((string) $value));
+
+        if ($route !== null && $numbers !== []) {
+            if ($this->isFirst($request, 'record:'.$route->uri().'|'.implode('|', $numbers), 'record_guessing')) {
+                $this->countTowards($request, 'record_guessing', 'refused', $this->visitorKey($request, 'records'), $status);
+            }
+        } elseif ($status === 404) {
+            $this->countTowards($request, 'scan', 'not_found', $this->visitorKey($request, 'missing'), $status);
+        }
+    }
+
+    private function countPasswordReset(Request $request): void
+    {
+        if (! $request->attributes->get(self::RESET_COUNTED)) {
+            $request->attributes->set(self::RESET_COUNTED, true);
+            $this->countTowards($request, 'form_flood', 'password_resets', $this->visitorKey($request, 'resets'));
+        }
+    }
+
+    /**
+     * Whether this visitor does this for the first time within the type's minutes.
+     */
+    private function isFirst(Request $request, string $what, string $type): bool
+    {
+        $visitor = $this->visitorKey($request, 'seen');
+
+        return $visitor !== null && $this->cache()->add($visitor.':'.hash('sha256', $what), true, $this->minutes($type) * 60);
+    }
+
+    private function routeOf(Request $request): ?Route
+    {
+        $route = $request->route();
+
+        return $route instanceof Route ? $route : null;
     }
 
     /**
@@ -141,7 +269,7 @@ class SecurityReporter
         }
     }
 
-    private function report(Request $request, string $type, string $rule, ?int $status = null, int $hits = 1): void
+    private function report(Request $request, string $type, string $rule, ?int $status = null, int $hits = 1, ?string $account = null): void
     {
         $ip = Visitor::ip($request, $this->config);
 
@@ -159,6 +287,7 @@ class SecurityReporter
             'status' => $status,
             'hits' => $hits,
             'timestamp' => now()->getTimestamp(),
+            ...($account === null ? [] : ['account' => $account]),
         ]);
     }
 
@@ -197,14 +326,23 @@ class SecurityReporter
         return $names === [] ? null : self::CACHE_PREFIX.'account:'.hash('sha256', $event->guard.'|'.mb_strtolower(implode('|', $names)));
     }
 
+    /**
+     * An account as a hash made with the site's token, which the dashboard doesn't have, so
+     * it can't be turned back into an ID.
+     */
+    private function accountHash(Login $event): string
+    {
+        return hash_hmac('sha256', $event->guard.'|'.$event->user->getAuthIdentifier(), (string) $this->config['token']);
+    }
+
     private function limit(string $type): int
     {
-        return max(2, (int) ($this->config['security'][$type]['limit'] ?? 10));
+        return max(2, (int) ($this->config['security'][$type]['limit'] ?? self::DEFAULT_LIMITS[$type]['limit']));
     }
 
     private function minutes(string $type): int
     {
-        return max(1, (int) ($this->config['security'][$type]['minutes'] ?? 10));
+        return max(1, (int) ($this->config['security'][$type]['minutes'] ?? self::DEFAULT_LIMITS[$type]['minutes']));
     }
 
     private function cache(): Repository

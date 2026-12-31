@@ -10,6 +10,8 @@ use Bitpixel\TrafficBeacon\Support\DashboardClient;
 use Illuminate\Auth\Events\Attempting;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Auth\Events\Login;
+use Illuminate\Auth\Events\PasswordResetLinkSent;
+use Illuminate\Auth\Events\Registered;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Events\ScheduledBackgroundTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskFailed;
@@ -42,7 +44,8 @@ use Throwable;
  * In the console, it also counts the queued jobs the workers run and reports the
  * scheduler's tasks and runs, for the dashboard's Jobs tab.
  *
- * A second middleware and the sign-in events watch for attacks, for its Security page.
+ * A second middleware and the sign-in events watch for attacks, for its Security page,
+ * which is also told which packages the site runs.
  */
 class TrafficBeaconServiceProvider extends ServiceProvider
 {
@@ -55,6 +58,7 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         $this->app->singleton(JobReporter::class, fn ($app) => new JobReporter($app['config']['traffic-beacon']));
         $this->app->singleton(ScheduleReporter::class, fn ($app) => new ScheduleReporter($app, $app['config']['traffic-beacon']));
         $this->app->singleton(SecurityReporter::class, fn ($app) => new SecurityReporter($app['config']['traffic-beacon']));
+        $this->app->singleton(PackageReporter::class, fn ($app) => new PackageReporter($app['config']['traffic-beacon']));
         $this->app->singleton(RecordTrafficBeacon::class, fn ($app) => new RecordTrafficBeacon(
             $app->make(BeaconBuffer::class),
             $app['config']['traffic-beacon'],
@@ -83,6 +87,8 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         $this->watchForAttacks();
 
         if (! $this->app->runningInConsole()) {
+            $this->reportPackages();
+
             return;
         }
 
@@ -122,6 +128,20 @@ class TrafficBeaconServiceProvider extends ServiceProvider
         Event::listen(Attempting::class, [$security, 'attempting']);
         Event::listen(Failed::class, [$security, 'signInFailed']);
         Event::listen(Login::class, [$security, 'signedIn']);
+        Event::listen(Registered::class, [$security, 'signedUp']);
+        Event::listen(PasswordResetLinkSent::class, [$security, 'passwordResetSent']);
+    }
+
+    /**
+     * Send the installed packages once a day, after a visitor has their answer.
+     */
+    private function reportPackages(): void
+    {
+        $packages = $this->app->make(PackageReporter::class);
+
+        if ($packages->enabled()) {
+            $this->app->terminating(fn () => $packages->reportIfDue());
+        }
     }
 
     /**

@@ -3,6 +3,7 @@
 namespace Bitpixel\TrafficBeacon\Middleware;
 
 use Bitpixel\TrafficBeacon\BeaconBuffer;
+use Bitpixel\TrafficBeacon\Support\DashboardCheck;
 use Bitpixel\TrafficBeacon\Support\VisitedPath;
 use Bitpixel\TrafficBeacon\Support\Visitor;
 use Closure;
@@ -110,6 +111,10 @@ class RecordTrafficBeacon
         }
 
         if (! in_array($request->getMethod(), self::METHODS, true) || $request->is(...$this->config['except'])) {
+            return false;
+        }
+
+        if (DashboardCheck::isGenuine($request, $this->config)) {
             return false;
         }
 

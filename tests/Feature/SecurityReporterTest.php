@@ -2,14 +2,18 @@
 
 use Bitpixel\TrafficBeacon\Middleware\WatchForAttacks;
 use Bitpixel\TrafficBeacon\SecurityReporter;
+use Bitpixel\TrafficBeacon\Support\DashboardCheck;
 use Bitpixel\TrafficBeacon\Support\DashboardClient;
 use Bitpixel\TrafficBeacon\Support\ThreatDetector;
 use Bitpixel\TrafficBeacon\TrafficBeaconServiceProvider;
 use Illuminate\Auth\Events\Attempting;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Auth\Events\Login;
+use Illuminate\Auth\Events\PasswordResetLinkSent;
+use Illuminate\Auth\Events\Registered;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Foundation\Auth\User;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Http\Request;
@@ -22,6 +26,7 @@ const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537
 
 beforeEach(function () {
     $this->freezeTime();
+    SecurityReporter::adminsAre(null);
     Http::fake(['dashboard.test/*' => Http::response(['accepted' => 1], 202)]);
 });
 
@@ -55,7 +60,7 @@ function failedSignIn(string $email = 'jane@example.com', string $ip = '203.0.11
     app(SecurityReporter::class)->signInFailed(new Failed('web', null, $credentials));
 }
 
-function successfulSignIn(bool $withPassword = true, string $ip = '203.0.113.7'): void
+function successfulSignIn(bool $withPassword = true, string $ip = '203.0.113.7', int $id = 1): void
 {
     visitorRequest('https://site.test/login', $ip, method: 'POST');
 
@@ -63,7 +68,7 @@ function successfulSignIn(bool $withPassword = true, string $ip = '203.0.113.7')
         app(SecurityReporter::class)->attempting(new Attempting('web', [], false));
     }
 
-    app(SecurityReporter::class)->signedIn(new Login('web', new GenericUser(['id' => 1]), false));
+    app(SecurityReporter::class)->signedIn(new Login('web', new GenericUser(['id' => $id]), false));
 }
 
 /**
@@ -281,3 +286,126 @@ it('watches in a deployed site unless turned off', function (bool $on) {
     expect(app(Kernel::class)->hasMiddleware(WatchForAttacks::class))->toBe($on)
         ->and(Event::hasListeners(Failed::class))->toBe($on);
 })->with([true, false]);
+
+/**
+ * The request a visitor makes, matched to a route.
+ */
+function routedRequest(string $url, string $uri, string $method = 'GET', ?string $name = null): Request
+{
+    $request = visitorRequest($url, method: $method);
+    $route = (new Route($method, $uri, ['as' => $name]))->bind($request);
+    $request->setRouteResolver(fn (): Route => $route);
+
+    return $request;
+}
+
+function refused(string $url, string $uri, int $status = 403): void
+{
+    app(SecurityReporter::class)->inspect(routedRequest($url, $uri), new Response(status: $status));
+}
+
+it('reports one address signing in to many accounts, each counted once', function () {
+    foreach ([...range(1, 9), 9, 9] as $id) {
+        successfulSignIn(id: $id);
+    }
+    foreach (range(20, 40) as $id) {
+        successfulSignIn(withPassword: false, id: $id);
+    }
+    expect(securityEvents())->toBe([]);
+
+    successfulSignIn(id: 10);
+
+    expect(securityEvents())->toHaveCount(1)
+        ->and(securityEvents()[0])->toMatchArray(['type' => 'many_accounts', 'rule' => 'one_ip', 'hits' => 10])
+        ->and(securityEvents()[0])->not->toHaveKey('account');
+});
+
+it('reports many different numbered records being refused', function (int $status) {
+    foreach ([...range(1, 19), 19, 19] as $id) {
+        refused("https://site.test/orders/{$id}", 'orders/{order}', $status);
+    }
+    expect(securityEvents())->toBe([]);
+
+    refused('https://site.test/orders/20', 'orders/{order}', $status);
+
+    expect(securityEvents())->toHaveCount(1)
+        ->and(securityEvents()[0])->toMatchArray(['type' => 'record_guessing', 'rule' => 'refused', 'hits' => 20, 'status' => $status, 'path' => '/orders/20']);
+})->with([403, 404]);
+
+it('does not take refused pages without a number for guessing records', function () {
+    foreach (range(1, 40) as $try) {
+        refused("https://site.test/posts/title-{$try}", 'posts/{post}');
+        refused("https://site.test/orders/{$try}", 'orders/{order}', 200);
+    }
+
+    expect(securityEvents())->toBe([]);
+});
+
+it('reports a flood of sign-ups, but not accounts made by a command', function () {
+    $user = new GenericUser(['id' => 1]);
+
+    foreach (range(1, 30) as $try) {
+        visitorRequest('https://site.test');
+        app(SecurityReporter::class)->signedUp(new Registered($user));
+    }
+    expect(securityEvents())->toBe([]);
+
+    foreach (range(1, 10) as $try) {
+        routedRequest('https://site.test/register', 'register', 'POST');
+        app(SecurityReporter::class)->signedUp(new Registered($user));
+    }
+
+    expect(array_column(securityEvents(), 'rule'))->toBe(['sign_ups']);
+});
+
+it('counts a password reset once, whether or not the account exists', function () {
+    foreach (range(1, 10) as $try) {
+        $request = routedRequest('https://site.test/forgot-password', 'forgot-password', 'POST', 'password.email');
+
+        if ($try % 2 === 0) {
+            app(SecurityReporter::class)->passwordResetSent(new PasswordResetLinkSent(new User));
+        }
+
+        app(SecurityReporter::class)->inspect($request, new Response(status: 302));
+        expect(securityEvents())->toHaveCount($try === 10 ? 1 : 0);
+    }
+
+    expect(securityEvents()[0])->toMatchArray(['type' => 'form_flood', 'rule' => 'password_resets', 'hits' => 10]);
+});
+
+it('reports an admin signing in, with the account scrambled, once the site says who they are', function () {
+    successfulSignIn(id: 7);
+    expect(securityEvents())->toBe([]);
+
+    SecurityReporter::adminsAre(fn (GenericUser $user): bool => $user->getAuthIdentifier() === 7);
+    successfulSignIn(id: 8);
+    successfulSignIn(withPassword: false, id: 7);
+    $events = securityEvents();
+
+    expect($events)->toHaveCount(1)
+        ->and($events[0])->toMatchArray(['type' => 'admin_sign_in', 'rule' => 'signed_in', 'ip' => '203.0.113.7'])
+        ->and($events[0]['account'])->toMatch('/^[0-9a-f]{64}$/')
+        ->and($events[0]['account'])->not->toBe(hash('sha256', 'web|7'));
+});
+
+it('leaves out the dashboard\'s own checks, but nobody else\'s', function (Closure $header, bool $isReported) {
+    answered('https://site.test/.env', headers: [DashboardCheck::HEADER => $header()]);
+
+    expect(securityEvents())->toHaveCount($isReported ? 1 : 0);
+})->with([
+    'signed' => [fn () => now()->getTimestamp().'.'.DashboardCheck::signature(now()->getTimestamp(), '/.env', 'bpx_test'), false],
+    'made up' => [fn () => now()->getTimestamp().'.'.str_repeat('a', 64), true],
+    'for another address' => [fn () => now()->getTimestamp().'.'.DashboardCheck::signature(now()->getTimestamp(), '/', 'bpx_test'), true],
+    'old' => [fn () => (now()->getTimestamp() - 600).'.'.DashboardCheck::signature(now()->getTimestamp() - 600, '/.env', 'bpx_test'), true],
+]);
+
+it('still notices a break-in when the site\'s rule for admins fails', function () {
+    SecurityReporter::adminsAre(fn (GenericUser $user): bool => throw new RuntimeException('No such column.'));
+
+    foreach (range(1, 10) as $try) {
+        failedSignIn("user{$try}@example.com");
+    }
+    successfulSignIn();
+
+    expect(array_column(securityEvents(), 'type'))->toBe(['password_guessing', 'break_in']);
+});

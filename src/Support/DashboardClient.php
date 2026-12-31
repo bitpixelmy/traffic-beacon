@@ -78,7 +78,7 @@ final class DashboardClient
     /**
      * Send a report, and keep it for later when the dashboard can't take it now.
      *
-     * @param  'issues'|'jobs'|'schedule'|'security'  $kind
+     * @param  'issues'|'jobs'|'schedule'|'security'|'packages'  $kind
      * @param  array<string, mixed>  $payload
      */
     public function deliver(string $kind, array $payload): Delivery
@@ -105,7 +105,7 @@ final class DashboardClient
         }
 
         $what = $kind === 'traffic' ? 'batch' : $kind;
-        $count = ['traffic' => 'beacons', 'issues' => 'issues', 'jobs' => 'jobs', 'security' => 'security'][$kind] ?? null;
+        $count = ['traffic' => 'beacons', 'issues' => 'issues', 'jobs' => 'jobs', 'security' => 'security', 'packages' => 'packages'][$kind] ?? null;
         $context = $count === null ? [] : [$count => count((array) ($payload[$count] ?? []))];
 
         try {
